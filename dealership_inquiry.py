@@ -102,25 +102,65 @@ def _normalized(value: str) -> str:
 
 
 def _visible_links(page: Page) -> list[LinkCandidate]:
-    links = page.get_by_role("link")
+    """Get visible links with crash resilience for pages with many links."""
     candidates = []
-    for index, text in enumerate(links.all_inner_texts()):
-        link = links.nth(index)
-        if not link.is_visible():
-            continue
-        aria_label = link.get_attribute("aria-label") or ""
-        context = link.evaluate(
-            """a => (a.closest('article, li, [class*="vehicle"], [class*="inventory"], [class*="result"]')
-                || a.parentElement)?.innerText?.trim().slice(0, 1200) || ''"""
-        )
-        candidates.append(
-            LinkCandidate(
-                href=link.get_attribute("href") or "",
-                text=(text or aria_label).strip(),
-                context=context,
-                index=index,
-            )
-        )
+    try:
+        # get_by_role("link") already matches link group elements too
+        all_links = page.get_by_role("link")
+        link_count = all_links.count()
+    except Exception:
+        return candidates
+
+    # Limit total links processed to avoid page crashes
+    max_links = 200
+    effective_count = min(link_count, max_links)
+
+    # Process in small batches to avoid crashes on pages with hundreds of links
+    batch_size = 20
+    for start in range(0, effective_count, batch_size):
+        end = min(start + batch_size, effective_count)
+        for i in range(start, end):
+            try:
+                element = all_links.nth(i)
+                if not element.is_visible():
+                    continue
+
+                # Filter out skip-links that break navigation
+                cls_attr = element.get_attribute("class") or ""
+                id_attr = element.get_attribute("id") or ""
+                if "skip" in cls_attr or "skip" in id_attr:
+                    continue
+                # Handle element based on its properties, not just explicit role attribute
+                text = _normalized(element.inner_text() or "")
+                aria_label = element.get_attribute("aria-label") or ""
+                if not text and not aria_label:
+                    continue
+
+                # Get context from parent element's nearby text
+                context = ""
+                try:
+                    # Use a different eval approach that avoids quote nesting issues
+                    parent_context = element.evaluate(
+                        "function(el) { "
+                        "const parent = el.closest('article, li, div, [class*=\"vehicle\"], [class*=\"inventory\"], [class*=\"result\"]); "
+                        "return parent ? parent.innerText.trim().slice(0, 1200) : ''; }"
+                    )
+                    if parent_context:
+                        context = _normalized(parent_context)
+                except Exception:
+                    pass
+
+                href = element.get_attribute("href") or ""
+                candidates.append(
+                    LinkCandidate(
+                        href=href,
+                        text=text or aria_label,
+                        context=context,
+                        index=i,
+                    )
+                )
+            except Exception:
+                continue
     return candidates
 
 
@@ -130,22 +170,39 @@ def _inventory_link(page: Page) -> LinkCandidate | None:
         text = _normalized(link.text)
         context = _normalized(link.context)
         combined = f"{text} {context}"
+        href = link.href.lower()
         score = 0
+        # Check for inventory-related terms in text or context
         if any(term in text for term in INVENTORY_TERMS):
             score += 12
+        if any(term in context for term in INVENTORY_TERMS):
+            score += 8
+        # Check for "new" in text or context
         if "new" in text:
             score += 5
-        if "inventory" in link.href.lower():
+        if "new" in context:
             score += 3
+        # Check href for inventory-related patterns
+        if "inventory" in href:
+            score += 3
+        if "cars" in href or "stock" in href or "lot" in href:
+            score += 2
+        # Penalize for non-inventory terms
         if any(word in text for word in ("used", "service", "parts", "finance")):
             score -= 15
         if "used" in context:
             score -= 10
+        # Bonus for "new" in combined without "used"
         if "new" in combined and "used" not in combined:
             score += 2
-        if score:
+        # Check for common dealership navigation patterns
+        if any(path in href for path in ("/new/", "/inventory/", "/new-inventory", "/new-vehicles")):
+            score += 5
+        if score > 0:
             candidates.append((score, link))
-    return max(candidates, key=lambda item: item[0], default=(0, None))[1]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda item: item[0])[1]
 
 
 def _vehicle_link(page: Page) -> tuple[LinkCandidate, bool] | None:
@@ -162,19 +219,30 @@ def _vehicle_link(page: Page) -> tuple[LinkCandidate, bool] | None:
             score += 12
         if any(token in href for token in ("/vehicle/", "/vehicles/", "/details", "vin=")):
             score += 5
-        if re.search(r"\b20\d{2}\b", context):
+        # Year detection - look for 20xx or 21xx in text or context
+        if re.search(r"\b20\d{2}\b", text) or re.search(r"\b20\d{2}\b", context):
             score += 2
-        if re.search(r"\bnew\b", context):
+        if "new" in text:
             score += 2
-        if "vehicle" in text and "available" in text:
-            score += 6
-        if "type=new" in page.url.lower():
+        if "new" in context:
+            score += 1
+        # Vehicle-related text patterns
+        if "vehicle" in text:
+            score += 3
+        if "available" in text:
             score += 2
-        if any(word in context for word in ("used", "pre-owned", "preowned", "certified")):
-            score -= 10
+        # Penalize for non-vehicle terms
         if any(word in text for word in ("compare", "favorite", "save", "finance")):
-            score -= 10
-        if score >= 5:
+            score -= 5
+        if any(word in context for word in ("used", "pre-owned", "preowned", "certified")):
+            score -= 8
+        # Common vehicle listing page patterns
+        if any(path in href for path in ("/vehicle/", "/vehicles/", "/car/", "/model/", "/details")):
+            score += 3
+        # Check for year patterns in href (e.g., /2024-model, /2026-model)
+        if re.search(r"\b20\d{2}\b", href):
+            score += 3
+        if score >= 3:
             candidates.append((score + (100 if is_detail else 0), link, is_detail))
     if not candidates:
         return None
@@ -185,13 +253,55 @@ def _vehicle_link(page: Page) -> tuple[LinkCandidate, bool] | None:
 def _follow_link(page: Page, link: LinkCandidate) -> str:
     current_url = page.url
     scheme = urlparse(link.href).scheme
-    if (
-        scheme in ("http", "https")
-        and link.href.split("#", 1)[0] != current_url.split("#", 1)[0]
-    ):
-        page.goto(link.href, wait_until="domcontentloaded", timeout=30000)
+    href = link.href.split("#", 1)[0]
+    if scheme in ("http", "https") and href != current_url.split("#", 1)[0]:
+        # Scroll the element into view before clicking
+        try:
+            page.evaluate(
+                "element => { element.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'auto'}); }",
+                link
+            )
+            page.wait_for_timeout(300)
+            # Try clicking via page.evaluate to avoid Playwright viewport checks
+            page.evaluate("element => element.click()", link)
+            page.wait_for_timeout(500)
+        except Exception:
+            # Fallback: use Playwright's click with retry
+            for attempt in range(3):
+                try:
+                    # Try to find by role="link group" first (for Toyota pattern),
+                    # fall back to role="link" (standard).
+                    target = page.locator(f"[role='link group']").filter(has_text=link.text).first
+                    if target.count() > 0:
+                        target.click()
+                    else:
+                        # Try standard "role=link" fallback
+                        target = page.get_by_role("link").nth(link.index)
+                        if target.count() > 0:
+                            target.click()
+                        else:
+                            # Last resort: just click nth by index
+                            page.get_by_role("link").nth(link.index).click()
+                    page.wait_for_timeout(500)
+                    break
+                except Exception:
+                    if attempt < 2:
+                        page.wait_for_timeout(200)
+                    else:
+                        raise
+        page.wait_for_load_state("domcontentloaded", timeout=30000)
     else:
-        page.get_by_role("link").nth(link.index).click()
+        # Element without an href (e.g. a link group card) — click via its role
+        try:
+            # Try role="link group" first (for Toyota pattern),
+            # fall back to role="link" (standard).
+            target = page.locator(f"[role='link group']").filter(has_text=link.text).first
+            if target.count() > 0:
+                target.click()
+            else:
+                page.get_by_role("link").nth(link.index).click()
+        except:
+            page.get_by_role("link").nth(link.index).click()
         page.wait_for_timeout(800)
     return page.url
 
