@@ -1,12 +1,11 @@
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 import unittest
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
-from dealership_inquiry import (
-    normalize_url,
-    run,
-)
+from playwright.sync_api import sync_playwright
+
+from dealership_inquiry import _fill_inquiry_form, _infer_zip, normalize_url, run
 
 
 class NormalizeUrlTests(unittest.TestCase):
@@ -31,9 +30,15 @@ class DealershipFlowTests(unittest.TestCase):
             def do_GET(self):
                 pages = {
                     "/": '<a href="/new-inventory">New Vehicle Inventory</a>',
+                    "/denied": "Access Denied. You don't have permission to access this page.",
                     "/new-inventory": (
                         '<article><p>2026 New Model A</p>'
-                        '<a href="/vehicle/model-a">View Details</a></article>'
+                        '<a href="/inventory/search?model=model-a&type=new">'
+                        '2026 New Model A, 3 Vehicles available</a></article>'
+                    ),
+                    "/inventory/search": (
+                        '<a role="link" onclick="window.location.href=\'/vehicle/model-a\'; return false">'
+                        '2026 New Model A - See vehicle detalis</a>'
                     ),
                     "/vehicle/model-a": (
                         '<form method="post" action="/submit">'
@@ -44,7 +49,7 @@ class DealershipFlowTests(unittest.TestCase):
                         '<button type="submit">Send Inquiry</button></form>'
                     ),
                 }
-                self._respond(pages.get(self.path, "Not found"))
+                self._respond(pages.get(urlsplit(self.path).path, "Not found"))
 
             def do_POST(self):
                 body = self.rfile.read(int(self.headers["Content-Length"])).decode()
@@ -82,6 +87,51 @@ class DealershipFlowTests(unittest.TestCase):
         self.assertEqual(self.handler.submitted_fields["lastName"], ["Lead"])
         self.assertEqual(self.handler.submitted_fields["phone"], ["847-654-3210"])
         self.assertEqual(self.handler.submitted_fields["email"], ["test@gmail.com"])
+
+    def test_reports_access_denial_instead_of_claiming_no_inventory(self):
+        homepage = f"http://127.0.0.1:{self.server.server_port}/denied"
+        result = run(homepage, zip_code=None, headless=True)
+
+        self.assertEqual(result.status, "blocked")
+        self.assertIn("denied browser access", result.message)
+
+
+class ContactConsentTests(unittest.TestCase):
+    def test_infers_zip_from_dealership_address(self):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            page = browser.new_page()
+            try:
+                page.set_content("<p>Sales: 10287 Fairfax Blvd. Fairfax, VA 22030</p>")
+                self.assertEqual(_infer_zip(page), "22030")
+            finally:
+                browser.close()
+
+    def test_does_not_submit_phone_when_form_requires_marketing_contact_consent(self):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            page = browser.new_page()
+            try:
+                page.set_content(
+                    """
+                    <div role="dialog">
+                      <input placeholder="First Name">
+                      <input placeholder="Last Name">
+                      <input placeholder="Email" type="email">
+                      <input placeholder="Phone" type="tel">
+                      <button>Submit</button>
+                      <p>Adding a phone number means you agree to marketing calls
+                      and text messages.</p>
+                    </div>
+                    """
+                )
+                submitted, message = _fill_inquiry_form(page, "22030")
+
+                self.assertFalse(submitted)
+                self.assertIn("marketing calls or texts", message)
+                self.assertEqual(page.locator("input[placeholder='Phone']").input_value(), "")
+            finally:
+                browser.close()
 
 
 if __name__ == "__main__":

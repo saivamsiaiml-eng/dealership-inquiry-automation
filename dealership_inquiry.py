@@ -6,8 +6,9 @@ import argparse
 import json
 import re
 import sys
+import time
 from dataclasses import asdict, dataclass
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from playwright.sync_api import (
     Browser,
@@ -35,7 +36,7 @@ INVENTORY_TERMS = (
     "view inventory",
     "inventory",
 )
-DETAIL_TERMS = ("view details", "vehicle details", "view vehicle", "see details", "details")
+DETAIL_TERMS = ("view details", "vehicle details", "view vehicle", "see details", "detali")
 INQUIRY_TERMS = (
     "contact us",
     "request information",
@@ -43,6 +44,7 @@ INQUIRY_TERMS = (
     "get e-price",
     "get internet price",
     "check availability",
+    "confirm availability",
     "ask a question",
     "send inquiry",
 )
@@ -70,6 +72,14 @@ class Result:
     confirmation: str | None = None
 
 
+@dataclass(frozen=True)
+class LinkCandidate:
+    href: str
+    text: str
+    context: str
+    index: int
+
+
 def normalize_url(value: str) -> str:
     value = value.strip()
     if not value:
@@ -91,61 +101,130 @@ def _normalized(value: str) -> str:
     return re.sub(r"\s+", " ", value.lower()).strip()
 
 
-def _visible_links(page: Page) -> list[dict[str, str]]:
-    return page.locator("a[href]").evaluate_all(
-        """links => links.filter(a => a.getClientRects().length).map(a => ({
-            href: a.href,
-            text: (a.innerText || a.getAttribute('aria-label') || '').trim(),
-            context: (a.closest('article, li, [class*="vehicle"], [class*="inventory"], [class*="result"]')
-                || a.parentElement)?.innerText?.trim().slice(0, 1200) || ''
-        }))"""
-    )
+def _visible_links(page: Page) -> list[LinkCandidate]:
+    links = page.get_by_role("link")
+    candidates = []
+    for index, text in enumerate(links.all_inner_texts()):
+        link = links.nth(index)
+        if not link.is_visible():
+            continue
+        aria_label = link.get_attribute("aria-label") or ""
+        context = link.evaluate(
+            """a => (a.closest('article, li, [class*="vehicle"], [class*="inventory"], [class*="result"]')
+                || a.parentElement)?.innerText?.trim().slice(0, 1200) || ''"""
+        )
+        candidates.append(
+            LinkCandidate(
+                href=link.get_attribute("href") or "",
+                text=(text or aria_label).strip(),
+                context=context,
+                index=index,
+            )
+        )
+    return candidates
 
 
-def _inventory_link(page: Page) -> str | None:
+def _inventory_link(page: Page) -> LinkCandidate | None:
     candidates = []
     for link in _visible_links(page):
-        text = _normalized(link["text"])
-        context = _normalized(link["context"])
+        text = _normalized(link.text)
+        context = _normalized(link.context)
         combined = f"{text} {context}"
         score = 0
         if any(term in text for term in INVENTORY_TERMS):
             score += 12
         if "new" in text:
             score += 5
-        if "inventory" in link["href"].lower():
+        if "inventory" in link.href.lower():
             score += 3
         if any(word in text for word in ("used", "service", "parts", "finance")):
             score -= 15
+        if "used" in context:
+            score -= 10
         if "new" in combined and "used" not in combined:
             score += 2
         if score:
-            candidates.append((score, link["href"]))
-    return max(candidates, default=(0, None))[1]
+            candidates.append((score, link))
+    return max(candidates, key=lambda item: item[0], default=(0, None))[1]
 
 
-def _vehicle_link(page: Page) -> str | None:
+def _vehicle_link(page: Page) -> tuple[LinkCandidate, bool] | None:
     candidates = []
     for link in _visible_links(page):
-        text = _normalized(link["text"])
-        context = _normalized(link["context"])
-        href = link["href"].lower()
+        text = _normalized(link.text)
+        context = _normalized(link.context)
+        href = link.href.lower()
         score = 0
-        if any(term in text for term in DETAIL_TERMS):
+        is_detail = any(term in text for term in DETAIL_TERMS) or any(
+            token in href for token in ("/vehicle/", "/vehicles/", "/details", "vin=")
+        )
+        if is_detail:
             score += 12
-        if any(token in href for token in ("/vehicle/", "/vehicles/", "/details/", "/new/")):
+        if any(token in href for token in ("/vehicle/", "/vehicles/", "/details", "vin=")):
             score += 5
         if re.search(r"\b20\d{2}\b", context):
             score += 2
         if re.search(r"\bnew\b", context):
+            score += 2
+        if "vehicle" in text and "available" in text:
+            score += 6
+        if "type=new" in page.url.lower():
             score += 2
         if any(word in context for word in ("used", "pre-owned", "preowned", "certified")):
             score -= 10
         if any(word in text for word in ("compare", "favorite", "save", "finance")):
             score -= 10
         if score >= 5:
-            candidates.append((score, link["href"]))
-    return max(candidates, default=(0, None))[1]
+            candidates.append((score + (100 if is_detail else 0), link, is_detail))
+    if not candidates:
+        return None
+    _, link, is_detail = max(candidates, key=lambda item: item[0])
+    return link, is_detail
+
+
+def _follow_link(page: Page, link: LinkCandidate) -> str:
+    current_url = page.url
+    scheme = urlparse(link.href).scheme
+    if (
+        scheme in ("http", "https")
+        and link.href.split("#", 1)[0] != current_url.split("#", 1)[0]
+    ):
+        page.goto(link.href, wait_until="domcontentloaded", timeout=30000)
+    else:
+        page.get_by_role("link").nth(link.index).click()
+        page.wait_for_timeout(800)
+    return page.url
+
+
+def _access_denied(page: Page) -> bool:
+    try:
+        text = _normalized(page.locator("body").inner_text(timeout=3000))
+    except PlaywrightTimeoutError:
+        return False
+    return "access denied" in text or "don't have permission to access" in text
+
+
+def _infer_zip(page: Page) -> str | None:
+    query_zip = parse_qs(urlparse(page.url).query).get("zipcode", [])
+    for value in query_zip:
+        if re.fullmatch(r"\d{5}", value):
+            return value
+    try:
+        text = page.locator("body").inner_text(timeout=3000)
+    except PlaywrightTimeoutError:
+        return None
+    match = re.search(r"\b[A-Z]{2}\s*,?\s*(\d{5})\b", text, re.I)
+    return match.group(1) if match else None
+
+
+def _wait_for_vehicle_link(page: Page, timeout_seconds: float = 10) -> tuple[LinkCandidate, bool] | None:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        candidate = _vehicle_link(page)
+        if candidate is not None:
+            return candidate
+        page.wait_for_timeout(500)
+    return None
 
 
 def _field_description(page: Page, locator: Locator) -> str:
@@ -173,18 +252,25 @@ def _field_description(page: Page, locator: Locator) -> str:
 
 
 def _find_inquiry_form(page: Page) -> Locator | None:
-    forms = page.locator("form")
-    for index in range(forms.count()):
-        form = forms.nth(index)
-        descriptions = [
-            _field_description(page, form.locator("input, textarea").nth(field_index))
-            for field_index in range(form.locator("input, textarea").count())
-        ]
-        has_email = any("email" in value for value in descriptions)
-        has_phone = any(any(term in value for term in ("phone", "mobile", "telephone", "tel")) for value in descriptions)
-        has_name = any(any(term in value for term in ("first", "last", "name", "given-name", "surname")) for value in descriptions)
-        if has_email and has_phone and has_name:
-            return form
+    for group in (page.get_by_role("dialog"), page.locator("form")):
+        for index in range(group.count()):
+            form = group.nth(index)
+            fields = form.locator("input, textarea, select")
+            descriptions = [
+                _field_description(page, fields.nth(field_index))
+                for field_index in range(fields.count())
+            ]
+            has_email = any("email" in value for value in descriptions)
+            has_phone = any(
+                any(term in value for term in ("phone", "mobile", "telephone", "tel"))
+                for value in descriptions
+            )
+            has_name = any(
+                any(term in value for term in ("first", "last", "name", "given-name", "surname"))
+                for value in descriptions
+            )
+            if has_email and has_phone and has_name:
+                return form
     return None
 
 
@@ -194,6 +280,23 @@ def _fill_inquiry_form(page: Page, zip_code: str | None) -> tuple[bool, str]:
         return False, "No inquiry form with name, phone, and email fields was found."
 
     fields = chosen.locator("input, textarea, select")
+    field_descriptions = [
+        _field_description(page, fields.nth(index))
+        for index in range(fields.count())
+    ]
+    form_text = _normalized(chosen.inner_text())
+    has_phone_field = any(
+        any(term in description for term in ("phone", "mobile", "telephone"))
+        for description in field_descriptions
+    )
+    if has_phone_field and "marketing" in form_text and any(
+        term in form_text for term in ("calls", "text messages", "sms")
+    ):
+        return (
+            False,
+            "The form links the phone number to marketing calls or texts; it was not submitted without explicit consent.",
+        )
+
     found: set[str] = set()
     for index in range(fields.count()):
         field = fields.nth(index)
@@ -236,7 +339,10 @@ def _fill_inquiry_form(page: Page, zip_code: str | None) -> tuple[bool, str]:
         if (
             field.is_visible()
             and "zip" in _field_description(page, field)
-            and field.get_attribute("required") is not None
+            and (
+                field.get_attribute("required") is not None
+                or field.get_attribute("aria-required") == "true"
+            )
         ):
             missing_zip = "zip" not in found
             break
@@ -293,8 +399,8 @@ def _confirmation(page: Page, previous_text: str, previous_url: str) -> str | No
 
 def run(homepage: str, zip_code: str | None, headless: bool) -> Result:
     homepage = normalize_url(homepage)
-    inventory_url = None
-    vehicle_url = None
+    inventory_url: str | None = None
+    vehicle_url: str | None = None
     with sync_playwright() as playwright:
         browser: Browser = playwright.chromium.launch(headless=headless)
         page = browser.new_page()
@@ -302,22 +408,60 @@ def run(homepage: str, zip_code: str | None, headless: bool) -> Result:
         try:
             page.goto(homepage, wait_until="domcontentloaded", timeout=30000)
             page.wait_for_timeout(1000)
-            inventory_url = _inventory_link(page)
-            if not inventory_url:
-                return Result("blocked", "Could not identify a new-vehicle inventory link on the homepage.", homepage)
-
-            page.goto(inventory_url, wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_timeout(1000)
-            vehicle_url = _vehicle_link(page)
-            if not vehicle_url:
+            if _access_denied(page):
                 return Result(
                     "blocked",
-                    "Opened the inventory page but could not identify a vehicle details link.",
+                    "The site denied browser access; automation did not attempt to bypass the restriction.",
                     homepage,
-                    page.url,
+                )
+            zip_code = zip_code or _infer_zip(page)
+            inventory_link = _inventory_link(page)
+            if inventory_link is None:
+                return Result("blocked", "Could not identify a new-vehicle inventory link on the homepage.", homepage)
+
+            inventory_url = _follow_link(page, inventory_link)
+            page.wait_for_timeout(1000)
+            if _access_denied(page):
+                return Result(
+                    "blocked",
+                    "The inventory page denied browser access; automation did not attempt to bypass the restriction.",
+                    homepage,
+                    inventory_url,
+                )
+            zip_code = zip_code or _infer_zip(page)
+
+            for _ in range(3):
+                vehicle_link = _wait_for_vehicle_link(page)
+                if vehicle_link is None:
+                    return Result(
+                        "blocked",
+                        "Opened the inventory page but could not identify a vehicle or vehicle-details link.",
+                        homepage,
+                        inventory_url,
+                        page.url,
+                    )
+                candidate, is_detail = vehicle_link
+                vehicle_url = _follow_link(page, candidate)
+                page.wait_for_timeout(800)
+                if is_detail:
+                    break
+                if _access_denied(page):
+                    return Result(
+                        "blocked",
+                        "A vehicle-listing page denied browser access; automation did not attempt to bypass the restriction.",
+                        homepage,
+                        inventory_url,
+                        page.url,
+                    )
+            else:
+                return Result(
+                    "blocked",
+                    "Could not reach an individual vehicle details page from the inventory listings.",
+                    homepage,
+                    inventory_url,
+                    vehicle_url,
                 )
 
-            page.goto(vehicle_url, wait_until="domcontentloaded", timeout=30000)
             page.wait_for_timeout(1000)
             body_text = _normalized(page.locator("body").inner_text(timeout=5000))
             if any(term in body_text for term in CAPTCHA_TERMS):
@@ -328,14 +472,20 @@ def run(homepage: str, zip_code: str | None, headless: bool) -> Result:
                     inventory_url,
                     page.url,
                 )
+            zip_code = zip_code or _infer_zip(page)
 
             if _find_inquiry_form(page) is None:
                 cta_pattern = re.compile("|".join(re.escape(term) for term in INQUIRY_TERMS), re.I)
-                ctas = page.locator("a, button, [role='button']").filter(has_text=cta_pattern)
-                for index in range(ctas.count()):
-                    if ctas.nth(index).is_visible():
-                        ctas.nth(index).click()
-                        page.wait_for_timeout(500)
+                for ctas in (
+                    page.get_by_role("button", name=cta_pattern),
+                    page.get_by_role("link", name=cta_pattern),
+                ):
+                    for index in range(ctas.count()):
+                        if ctas.nth(index).is_visible():
+                            ctas.nth(index).click()
+                            page.wait_for_timeout(500)
+                            break
+                    if _find_inquiry_form(page) is not None:
                         break
 
             previous_text = _normalized(page.locator("body").inner_text(timeout=5000))
