@@ -1,11 +1,20 @@
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import sync_playwright
 
-from dealership_inquiry import _fill_inquiry_form, _infer_zip, normalize_url, run
+from dealership_inquiry import (
+    _authorized_host,
+    _fill_inquiry_form,
+    _infer_zip,
+    _find_inquiry_form,
+    normalize_url,
+    run,
+)
 
 
 class NormalizeUrlTests(unittest.TestCase):
@@ -32,20 +41,20 @@ class DealershipFlowTests(unittest.TestCase):
                     "/": '<a href="/new-inventory">New Vehicle Inventory</a>',
                     "/denied": "Access Denied. You don't have permission to access this page.",
                     "/new-inventory": (
-                        '<article><p>2026 New Model A</p>'
-                        '<a href="/inventory/search?model=model-a&type=new">'
-                        '2026 New Model A, 3 Vehicles available</a></article>'
-                    ),
-                    "/inventory/search": (
-                        '<a role="link" onclick="window.location.href=\'/vehicle/model-a\'; return false">'
-                        '2026 New Model A - See vehicle detalis</a>'
+                        '<article><h2>2026 New Model A</h2>'
+                        '<a href="/vehicle/model-a?type=new&vin=VIN-A">'
+                        '2026 New Model A - View Details</a></article>'
                     ),
                     "/vehicle/model-a": (
+                        '<h1>2026 New Model A</h1>'
                         '<form method="post" action="/submit">'
+                        '<input type="hidden" name="vehicle" value="2026 New Model A">'
+                        '<input type="hidden" name="vin" value="VIN-A">'
                         '<input name="firstName" placeholder="First name" required>'
                         '<input name="lastName" placeholder="Last name" required>'
                         '<input name="phone" type="tel" required>'
                         '<input name="email" type="email" required>'
+                        '<input name="zip" placeholder="ZIP" required>'
                         '<button type="submit">Send Inquiry</button></form>'
                     ),
                 }
@@ -67,6 +76,7 @@ class DealershipFlowTests(unittest.TestCase):
 
         cls.server = HTTPServer(("127.0.0.1", 0), Handler)
         cls.handler = Handler
+        cls.temp_dir = TemporaryDirectory()
         cls.server_thread = Thread(target=cls.server.serve_forever, daemon=True)
         cls.server_thread.start()
 
@@ -75,25 +85,61 @@ class DealershipFlowTests(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
         cls.server_thread.join()
+        cls.temp_dir.cleanup()
 
     def test_discovers_vehicle_submits_lead_and_reports_receipt(self):
         homepage = f"http://127.0.0.1:{self.server.server_port}/"
-        result = run(homepage, zip_code=None, headless=True)
+        result = run(
+            homepage,
+            zip_code="20147",
+            headless=True,
+            state_path=Path(self.temp_dir.name) / "attempts.sqlite3",
+        )
 
-        self.assertEqual(result.status, "confirmed")
+        self.assertEqual(result.status, "confirmed", result.message)
         self.assertEqual(result.inventory, f"http://127.0.0.1:{self.server.server_port}/new-inventory")
-        self.assertEqual(result.vehicle, f"http://127.0.0.1:{self.server.server_port}/vehicle/model-a")
+        self.assertIn("/vehicle/model-a", result.vehicle)
         self.assertEqual(self.handler.submitted_fields["firstName"], ["Test"])
         self.assertEqual(self.handler.submitted_fields["lastName"], ["Lead"])
         self.assertEqual(self.handler.submitted_fields["phone"], ["847-654-3210"])
         self.assertEqual(self.handler.submitted_fields["email"], ["test@gmail.com"])
+        self.assertEqual(self.handler.submitted_fields["zip"], ["20147"])
+        self.assertEqual(result.duration_seconds > 0, True)
 
     def test_reports_access_denial_instead_of_claiming_no_inventory(self):
         homepage = f"http://127.0.0.1:{self.server.server_port}/denied"
-        result = run(homepage, zip_code=None, headless=True)
+        result = run(
+            homepage,
+            zip_code=None,
+            headless=True,
+            state_path=Path(self.temp_dir.name) / "denied.sqlite3",
+        )
 
         self.assertEqual(result.status, "blocked")
         self.assertIn("denied browser access", result.message)
+
+    def test_external_host_requires_explicit_domain_authorization(self):
+        self.assertFalse(_authorized_host("dealer.example", None))
+        self.assertTrue(_authorized_host("www.dealer.example", {"dealer.example"}))
+
+    def test_inquiry_form_must_match_vehicle_identity(self):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            page = browser.new_page()
+            try:
+                page.set_content(
+                    """
+                    <h1>2026 Model A</h1>
+                    <form>
+                      <input type="hidden" name="vehicle" value="2026 Model B">
+                      <input name="firstName"><input name="lastName">
+                      <input name="phone"><input name="email" type="email">
+                    </form>
+                    """
+                )
+                self.assertIsNone(_find_inquiry_form(page, "2026 model a"))
+            finally:
+                browser.close()
 
 
 class ContactConsentTests(unittest.TestCase):
@@ -104,6 +150,24 @@ class ContactConsentTests(unittest.TestCase):
             try:
                 page.set_content("<p>Sales: 10287 Fairfax Blvd. Fairfax, VA 22030</p>")
                 self.assertEqual(_infer_zip(page), "22030")
+            finally:
+                browser.close()
+
+    def test_infers_zip_from_structured_business_data(self):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            page = browser.new_page()
+            try:
+                page.set_content(
+                    """
+                    <script type="application/ld+json">
+                    {"@type":"AutoDealer","address":{
+                      "@type":"PostalAddress","postalCode":"20147-1234"
+                    }}
+                    </script>
+                    """
+                )
+                self.assertEqual(_infer_zip(page), "20147")
             finally:
                 browser.close()
 
