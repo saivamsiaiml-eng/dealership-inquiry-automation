@@ -70,7 +70,8 @@ class DealershipLayoutIntegrationTests(unittest.TestCase):
                     route = f"/new-inventory?type=new&layout={layout}"
                     if layout == "used-target":
                         route = "/used-inventory?type=used"
-                    self._respond(f'<a href="{route}">New Inventory</a>')
+                    location = "<p>Fairfax, VA 20147</p>" if layout == "auto-zip" else ""
+                    self._respond(f'{location}<a href="{route}">New Inventory</a>')
                     return
                 if path in ("/new-inventory", "/used-inventory"):
                     if query.get("layout") == ["group"]:
@@ -213,12 +214,12 @@ class DealershipLayoutIntegrationTests(unittest.TestCase):
     def tearDown(self):
         self.temp_dir.cleanup()
 
-    def run_site(self, path="/", *, timeout_ms=1000, report=False):
+    def run_site(self, path="/", *, timeout_ms=1000, report=False, zip_code="20147"):
         homepage = f"http://127.0.0.1:{self.server.server_port}{path}"
         report_path = Path(self.temp_dir.name) / "report.json" if report else None
         return run(
             homepage,
-            "20147",
+            zip_code,
             headless=True,
             state_path=Path(self.temp_dir.name) / "state.sqlite3",
             screenshots_dir=Path(self.temp_dir.name) / "screenshots",
@@ -229,6 +230,15 @@ class DealershipLayoutIntegrationTests(unittest.TestCase):
     def test_discovers_delayed_inventory_content(self):
         result = self.run_site("/delayed")
         self.assertEqual(result.status, "confirmed", result.message)
+
+    def test_auto_discovers_required_zip_without_override(self):
+        result = self.run_site("/?layout=auto-zip", zip_code=None)
+        self.assertEqual(result.status, "confirmed", result.message)
+        self.assertEqual(result.zip_code, "20147")
+        self.assertEqual(
+            self.handler.submitted_fields["/submit"]["zip"],
+            ["20147"],
+        )
 
     def test_waits_for_new_inventory_when_used_inventory_is_already_visible(self):
         result = self.run_site("/delayed-with-used")

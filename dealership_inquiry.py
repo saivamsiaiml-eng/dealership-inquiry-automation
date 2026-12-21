@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import re
 import sqlite3
 import sys
@@ -66,6 +67,7 @@ CONFIRMATION_TERMS = (
     "we received your message",
 )
 CAPTCHA_TERMS = ("captcha", "recaptcha", "hcaptcha", "verify you are human", "robot check")
+AUTHORIZED_DOMAINS_ENV = "DEALERSHIP_INQUIRY_AUTHORIZED_DOMAINS"
 
 
 @dataclass
@@ -108,6 +110,17 @@ def normalize_url(value: str) -> str:
     ):
         raise ValueError("Enter a valid http or https dealership homepage URL.")
     return value
+
+
+def _configured_authorized_domains(
+    cli_domains: list[str],
+    environment_domains: str | None,
+) -> set[str]:
+    domains = {domain.strip() for domain in cli_domains if domain.strip()}
+    for domain in (environment_domains or "").replace(",", "\n").splitlines():
+        if domain.strip():
+            domains.add(domain.strip())
+    return domains
 
 
 def _normalized(value: str) -> str:
@@ -1090,7 +1103,10 @@ def main() -> int:
         action="append",
         default=[],
         metavar="DOMAIN",
-        help="Explicitly authorize this test domain for submission; repeat for approved linked domains",
+        help=(
+            "Explicitly authorize this test domain for submission; repeat for approved linked domains. "
+            "May also be preconfigured with DEALERSHIP_INQUIRY_AUTHORIZED_DOMAINS."
+        ),
     )
     parser.add_argument("--report", default="reports/latest.json", help="Path for the JSON run report")
     parser.add_argument(
@@ -1110,7 +1126,10 @@ def main() -> int:
             args.homepage,
             args.zip_code,
             headless=not args.headed,
-            authorized_domains=set(args.authorize_domain),
+            authorized_domains=_configured_authorized_domains(
+                args.authorize_domain,
+                os.environ.get(AUTHORIZED_DOMAINS_ENV),
+            ),
             report_path=args.report,
             screenshots_dir=args.screenshots_dir,
             state_path=args.state_file,

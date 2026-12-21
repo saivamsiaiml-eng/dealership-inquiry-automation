@@ -20,25 +20,29 @@ python -m playwright install chromium
 Only run a live submission against a test website you are explicitly
 authorized to test, and use authorized test contact details. The supplied
 prototype lead is `Test Lead`, `847-654-3210`, `test@gmail.com`. Submission is
-disabled unless the homepage's domain is explicitly authorized with
-`--authorize-domain`. Linked subdomains are allowed; separately hosted
-inventory providers must each be authorized by repeating that option.
+disabled unless the homepage's domain is explicitly authorized. Preconfigure
+approved bare domains once per PowerShell session, comma-separated:
 
 ```powershell
-python dealership_inquiry.py https://authorized-test-dealer.example `
-  --authorize-domain authorized-test-dealer.example `
-  --zip 20147
+$env:DEALERSHIP_INQUIRY_AUTHORIZED_DOMAINS = "authorized-test-dealer.example,inventory-provider.example"
+python dealership_inquiry.py https://authorized-test-dealer.example
 ```
 
-`--zip` overrides ZIP discovery. Otherwise the tool checks Schema.org
-JSON-LD `postalCode`, a `zipcode` URL parameter, and visible US address text.
-Use `--headed` to display the browser. If Chrome is installed, use its channel
-instead of bundled Chromium:
+The homepage is the only required command-line argument when it matches the
+preconfigured allowlist. You can also pass `--authorize-domain DOMAIN`
+(repeatable); those domains are added to the environment allowlist. Linked
+subdomains are allowed. Separately hosted inventory providers must be
+preauthorized as well. With no allowlist configured, external targets remain
+blocked.
+
+Automatic ZIP discovery is the default: the tool checks Schema.org JSON-LD
+`postalCode`, a `zipcode` URL parameter, and visible US address text as it
+visits the homepage, inventory, and vehicle pages. `--zip` is an optional
+override, not required for normal execution. Use `--headed` to display the
+browser. If Chrome is installed, use its channel instead of bundled Chromium:
 
 ```powershell
-python dealership_inquiry.py https://authorized-test-dealer.example `
-  --authorize-domain authorized-test-dealer.example `
-  --zip 20147 --headed --channel chrome
+python dealership_inquiry.py https://authorized-test-dealer.example --headed --channel chrome
 ```
 
 Each run emits JSON to stdout and structured JSON stage events to stderr.
@@ -74,14 +78,17 @@ These fixture results do not imply that a real dealership submission works.
 
 | Target | Result |
 |---|---|
-| Local dealership fixtures | `python -m pytest -v`: 36 passed on Python 3.13 with Playwright Chromium. One third-party AnyIO/pytest deprecation warning was emitted. |
+| Local dealership fixtures | `python -m pytest -v`: 39 passed, 0 failed, 0 skipped on Python 3.13 with Playwright Chromium. One third-party AnyIO/pytest deprecation warning was emitted. |
 | Local Chrome demo | Headed Chrome completed the loopback fixture flow and detected its receipt in 2.607 seconds. This was not a dealership submission. |
-| Honda USA manufacturer homepage | One authorized visible run stopped at the homepage because no new-vehicle inventory link was identified. A “Search Inventory” control was visible, but no vehicle or form was reached. No lead was submitted and no receipt was confirmed. This is not a dealership-site result. |
-| Ourisman Fairfax Toyota | No lead submitted; no receipt confirmed. The first headless attempt was denied. A visible-browser investigation reached Toyota SmartPath and a 2026 RAV4 SE availability dialog. The dialog linked the phone field to marketing calls/texts; submission was stopped. |
+| Honda USA manufacturer homepage | One authorized visible run stopped at the homepage because the manufacturer’s “Search Inventory” control could not be validated as a dealership new-vehicle inventory destination. No vehicle or form was reached; no contact details were entered and no receipt was confirmed. This is not a dealership-site result. |
+| Ourisman Fairfax Toyota | The initial headless attempt was denied. A visible-browser investigation reached Toyota SmartPath and a 2026 RAV4 SE availability dialog. The phone field was tied to marketing calls/texts, so submission stopped before a lead was sent. No receipt was confirmed. |
 
 The site displayed ZIP 22030 in its Fairfax address and SmartPath URL. ZIP
-20147 was supplied for local override testing only; it was not submitted to
-the dealership. No live submission has been authorized or performed.
+20147 was used in local override tests and supplied on the one-time Honda
+navigation attempt, which stopped before reaching a form; it was not
+submitted. No live lead submission or receipt confirmation has been recorded.
+For the latest audit, no authorized dealership URLs or authorized test-contact
+use were available, so no additional live submission tests were attempted.
 
 ## Troubleshooting and limitations
 

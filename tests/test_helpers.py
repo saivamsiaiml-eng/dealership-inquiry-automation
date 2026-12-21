@@ -1,9 +1,15 @@
+import json
+import os
+import sys
+from contextlib import redirect_stdout
+from io import StringIO
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
 from urllib.parse import parse_qs, urlsplit
+from unittest.mock import patch
 
 from playwright.sync_api import sync_playwright
 
@@ -12,6 +18,8 @@ from dealership_inquiry import (
     _fill_inquiry_form,
     _infer_zip,
     _find_inquiry_form,
+    Result,
+    main,
     normalize_url,
     run,
 )
@@ -28,6 +36,49 @@ class NormalizeUrlTests(unittest.TestCase):
         for value in ("", "ftp://dealer.example", "not a url"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 normalize_url(value)
+
+
+class CliConfigurationTests(unittest.TestCase):
+    def test_homepage_only_cli_uses_preconfigured_domains_and_no_zip_override(self):
+        stub_result = Result(
+            status="blocked",
+            message="Expected stub result.",
+            homepage="https://dealer.example",
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {"DEALERSHIP_INQUIRY_AUTHORIZED_DOMAINS": "dealer.example, inventory.example"},
+            ),
+            patch.object(sys, "argv", ["dealership_inquiry.py", "https://dealer.example"]),
+            patch("dealership_inquiry.run", return_value=stub_result) as run_mock,
+            redirect_stdout(StringIO()),
+        ):
+            main()
+
+        args, kwargs = run_mock.call_args
+        self.assertEqual(args[0], "https://dealer.example")
+        self.assertIsNone(args[1])
+        self.assertEqual(
+            kwargs["authorized_domains"],
+            {"dealer.example", "inventory.example"},
+        )
+
+    def test_external_homepage_remains_blocked_without_preconfigured_domain(self):
+        output = StringIO()
+        with (
+            patch.dict(os.environ, {"DEALERSHIP_INQUIRY_AUTHORIZED_DOMAINS": ""}),
+            patch.object(sys, "argv", ["dealership_inquiry.py", "https://dealer.example"]),
+            patch(
+                "dealership_inquiry._report",
+                side_effect=lambda result, report_path: result,
+            ),
+            redirect_stdout(output),
+        ):
+            exit_code = main()
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(json.loads(output.getvalue())["status"], "blocked")
 
 
 class DealershipFlowTests(unittest.TestCase):
