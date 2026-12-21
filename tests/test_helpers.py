@@ -197,6 +197,32 @@ class ContactConsentTests(unittest.TestCase):
             finally:
                 browser.close()
 
+    def test_detects_marketing_phone_disclosure_outside_form(self):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            page = browser.new_page()
+            try:
+                page.set_content(
+                    """
+                    <p>By providing your phone number, you agree to receive
+                    marketing calls and text messages.</p>
+                    <form>
+                      <input placeholder="First Name">
+                      <input placeholder="Last Name">
+                      <input placeholder="Email" type="email">
+                      <input placeholder="Phone" type="tel">
+                      <button>Submit</button>
+                    </form>
+                    """
+                )
+                submitted, message = _fill_inquiry_form(page, "22030")
+
+                self.assertFalse(submitted)
+                self.assertIn("marketing calls or texts", message)
+                self.assertEqual(page.locator("input[placeholder='Phone']").input_value(), "")
+            finally:
+                browser.close()
+
 
 if __name__ == "__main__":
     unittest.main()

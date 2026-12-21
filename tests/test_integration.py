@@ -105,6 +105,9 @@ class DealershipLayoutIntegrationTests(unittest.TestCase):
                     )
                     return
                 if path == "/vehicle/model-a":
+                    if query.get("layout") == ["mislabelled-used"]:
+                        self._respond("<title>Used 2026 Model A</title><h1>Used 2026 Model A</h1>")
+                        return
                     if query.get("layout") == ["dialog"]:
                         self._respond(
                             """<h1>2026 Model A</h1>
@@ -134,14 +137,21 @@ class DealershipLayoutIntegrationTests(unittest.TestCase):
                         action,
                         identity=identity,
                         missing_required=query.get("layout") == ["required"],
+                        aria_required=query.get("layout") == ["aria-required"],
                     )
                     self._respond(f"<h1>2026 Model A</h1>{form}")
                     return
                 self._respond("Not found", status=404)
 
             @staticmethod
-            def _form(action, identity="VIN-A", missing_required=False):
-                extra_required = '<textarea name="trade-in" required></textarea>' if missing_required else ""
+            def _form(action, identity="VIN-A", missing_required=False, aria_required=False):
+                extra_required = (
+                    '<textarea name="trade-in" required></textarea>'
+                    if missing_required
+                    else '<input name="trade-in" aria-required="true">'
+                    if aria_required
+                    else ""
+                )
                 return (
                     f'<form method="post" action="{action}">'
                     f'<input type="hidden" name="vin" value="{identity}">'
@@ -238,12 +248,18 @@ class DealershipLayoutIntegrationTests(unittest.TestCase):
 
     def test_used_inventory_destination_is_rejected(self):
         result = self.run_site("/?layout=used-target")
-        self.assertEqual(result.status, "blocked")
+        self.assertEqual(result.status, "blocked", result.message)
         self.assertIn("new-vehicle inventory link", result.message)
 
     def test_used_vehicle_detail_in_new_inventory_is_not_opened(self):
         result = self.run_site("/?layout=used-vehicle")
         self.assertEqual(result.status, "blocked")
+        self.assertEqual(self.handler.submissions.get("/submit", 0), 0)
+
+    def test_used_vehicle_heading_overrides_new_query_parameter(self):
+        result = self.run_site("/?layout=mislabelled-used")
+        self.assertEqual(result.status, "blocked")
+        self.assertIn("could not be verified as a new vehicle", result.message)
         self.assertEqual(self.handler.submissions.get("/submit", 0), 0)
 
     def test_invalid_javascript_destination_is_rejected(self):
@@ -260,6 +276,12 @@ class DealershipLayoutIntegrationTests(unittest.TestCase):
 
     def test_required_unmapped_field_prevents_submission(self):
         result = self.run_site("/?layout=required")
+        self.assertEqual(result.status, "blocked")
+        self.assertIn("nothing was submitted", result.message)
+        self.assertEqual(self.handler.submissions.get("/submit", 0), 0)
+
+    def test_aria_required_unmapped_field_prevents_submission(self):
+        result = self.run_site("/?layout=aria-required")
         self.assertEqual(result.status, "blocked")
         self.assertIn("nothing was submitted", result.message)
         self.assertEqual(self.handler.submissions.get("/submit", 0), 0)

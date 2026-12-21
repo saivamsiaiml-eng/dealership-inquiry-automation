@@ -361,6 +361,15 @@ def _is_new_inventory_page(page: Page, candidate: LinkCandidate) -> bool:
 
 def _is_new_vehicle_page(page: Page, came_from_new_inventory: bool = False) -> bool:
     query = parse_qs(urlparse(page.url).query)
+    title = _normalized(page.title())
+    headings = page.locator("h1, h2, [role='heading']")
+    heading_text = " ".join(
+        _normalized(headings.nth(index).inner_text())
+        for index in range(headings.count())
+        if headings.nth(index).is_visible()
+    )
+    if re.search(r"\bused\b|\bpre[\s-]?owned\b", f"{title} {heading_text}"):
+        return False
     if query.get("type"):
         return query["type"][0].lower() == "new"
     text = _normalized(page.locator("body").inner_text(timeout=3000))
@@ -588,12 +597,14 @@ def _fill_inquiry_form(
     form_text = _normalized(
         visible_dialog.inner_text() if visible_dialog is not None else chosen.inner_text()
     )
+    page_text = _normalized(page.locator("body").inner_text())
+    consent_text = f"{form_text} {page_text}"
     has_phone_field = any(
         any(term in description for term in ("phone", "mobile", "telephone"))
         for description in field_descriptions
     )
-    if has_phone_field and "marketing" in form_text and any(
-        term in form_text
+    if has_phone_field and "marketing" in consent_text and any(
+        term in consent_text
         for term in ("calls", "text messages", "texts", "sms", "communications")
     ):
         return (
@@ -677,6 +688,45 @@ def _fill_inquiry_form(
         field = invalid_fields.nth(index)
         if field.is_visible():
             invalid_descriptions.append(_field_description(page, field) or "unnamed required field")
+    required_fields = chosen.locator("[required], [aria-required='true']")
+    for index in range(required_fields.count()):
+        field = required_fields.nth(index)
+        if not field.is_visible() or not field.is_enabled():
+            continue
+        kind = (field.get_attribute("type") or "").lower()
+        role = (field.get_attribute("role") or "").lower()
+        if kind == "radio":
+            has_value = field.evaluate(
+                """element => {
+                  if (!element.name || !element.form) return element.checked;
+                  return Array.from(element.form.elements).some(
+                    candidate => candidate.type === 'radio'
+                      && candidate.name === element.name
+                      && candidate.checked
+                  );
+                }"""
+            )
+        elif kind == "checkbox" or role in ("checkbox", "switch"):
+            has_value = (
+                field.is_checked()
+                if kind == "checkbox"
+                else field.get_attribute("aria-checked") == "true"
+            )
+        elif role == "radio":
+            has_value = field.get_attribute("aria-checked") == "true"
+        else:
+            has_value = bool(
+                str(
+                    field.evaluate(
+                        "element => 'value' in element ? element.value : element.innerText"
+                    )
+                    or ""
+                ).strip()
+            )
+        if not has_value:
+            invalid_descriptions.append(
+                _field_description(page, field) or "unnamed required field"
+            )
     if invalid_descriptions:
         return (
             False,

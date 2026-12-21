@@ -51,8 +51,8 @@ retried; inspect the report and site before choosing a new state file.
 
 Statuses are `confirmed`, `not_confirmed`, `blocked`, and `error`. CAPTCHA,
 access-denial, and rate-limit responses are reported without bypassing or
-retrying. The tool blocks forms that tie the supplied phone number to
-marketing calls or texts, and does not check or accept marketing consent.
+retrying. If visible page text links the phone field with marketing calls or
+texts, the tool blocks submission; it never selects or accepts consent.
 
 ## Tests
 
@@ -74,7 +74,8 @@ These fixture results do not imply that a real dealership submission works.
 
 | Target | Result |
 |---|---|
-| Local dealership fixtures | Automated tests verify form submission and a newly displayed receipt. |
+| Local dealership fixtures | `python -m pytest -v`: 36 passed on Python 3.13 with Playwright Chromium. One third-party AnyIO/pytest deprecation warning was emitted. |
+| Local Chrome demo | Headed Chrome completed the loopback fixture flow and detected its receipt in 2.607 seconds. This was not a dealership submission. |
 | Ourisman Fairfax Toyota | No lead submitted; no receipt confirmed. The first headless attempt was denied. A visible-browser investigation reached Toyota SmartPath and a 2026 RAV4 SE availability dialog. The dialog linked the phone field to marketing calls/texts; submission was stopped. |
 
 The site displayed ZIP 22030 in its Fairfax address and SmartPath URL. ZIP
@@ -90,6 +91,10 @@ the dealership. No live submission has been authorized or performed.
 - Headless browser access may be denied. Try a visible browser only where
   authorized. The tool will report access blocks; it does not disguise
   automation or bypass site restrictions.
+- Direct candidate hosts are checked before navigation, and final hosts are
+  checked afterward. A cross-domain HTTP redirect can be followed by the
+  browser before the final-host check blocks the flow; do not test sites that
+  redirect to domains you are not authorized to access.
 - Inventory cards/forms vary. Discovery uses visible links, URL clues,
   accessible roles, and bounded DOM-condition waits, but unusual dealer
   platforms can still be reported as blocked.
@@ -103,10 +108,15 @@ the dealership. No live submission has been authorized or performed.
   SQLite ledger intentionally errs on the side of avoiding duplicate leads.
 - ZIP extraction handles common US five-digit addresses and JSON-LD
   `postalCode`; ambiguous or non-US formats may need `--zip`.
+- The consent guard scans visible page text and can conservatively block if
+  unrelated page copy mentions marketing calls or texts. It does not interpret
+  consent language or accept consent.
 - Some forms require additional fields, consent, CAPTCHA, login, or
-  browser-specific behavior. Unmapped required fields block submission.
+  browser-specific behavior. Unmapped native or ARIA-required fields block
+  submission.
 
 ## GitHub Actions
 
 `.github/workflows/tests.yml` installs Python dependencies and Playwright
-Chromium, then runs the full local test suite on pushes and pull requests.
+Chromium, then runs the full local test suite on Python 3.10 and 3.13 for
+pushes and pull requests.

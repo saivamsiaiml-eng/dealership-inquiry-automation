@@ -3,7 +3,12 @@ from unittest.mock import patch
 
 from playwright.sync_api import sync_playwright
 
-from dealership_inquiry import LinkCandidate, _confirmation, _inventory_link
+from dealership_inquiry import (
+    LinkCandidate,
+    _confirmation,
+    _inventory_link,
+    _is_new_vehicle_page,
+)
 
 
 class ReportedBugRegressionTests(unittest.TestCase):
@@ -16,6 +21,26 @@ class ReportedBugRegressionTests(unittest.TestCase):
         )
         with patch("dealership_inquiry._visible_links", return_value=[used_inventory]):
             self.assertIsNone(_inventory_link(None))
+
+    def test_negative_inventory_candidate_score_is_rejected(self):
+        low_score_candidate = LinkCandidate(
+            href="https://dealer.example/new/",
+            text="Service",
+            context="Used vehicle specials",
+            index=0,
+        )
+        with patch("dealership_inquiry._visible_links", return_value=[low_score_candidate]):
+            self.assertIsNone(_inventory_link(None))
+
+    def test_used_vehicle_heading_overrides_new_inventory_source(self):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            page = browser.new_page()
+            try:
+                page.set_content("<h1>Used 2024 Model A</h1>")
+                self.assertFalse(_is_new_vehicle_page(page, came_from_new_inventory=True))
+            finally:
+                browser.close()
 
     def test_generic_success_url_is_not_receipt_evidence(self):
         with sync_playwright() as playwright:
