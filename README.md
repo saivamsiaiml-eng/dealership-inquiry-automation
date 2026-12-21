@@ -1,118 +1,112 @@
-# Dealership inquiry prototype
+# Dealership inquiry automation
 
-A command-line browser tool that starts at a dealership homepage, follows a
-new-vehicle inventory link, opens a vehicle listing, fills an inquiry form
-with the supplied test lead, submits it, and reports whether the page confirms
-receipt. It uses no LLM calls and does not attempt to bypass CAPTCHA or
-human-verification challenges.
+Python CLI built with Playwright. It discovers a dealership's new-vehicle
+inventory and a vehicle details page, locates a vehicle-associated inquiry
+form, and reports only a receipt message that appeared after submission.
+There are no LLM/runtime AI calls.
 
-## Run
+## Installation
 
-Requires Python 3.10+ and Playwright's Chromium browser.
+Requires Python 3.10+.
 
 ```powershell
 python -m pip install -r requirements.txt
+python -m pip install pytest
 python -m playwright install chromium
-python dealership_inquiry.py https://dealership-homepage.example
 ```
 
-If the form requires the dealership ZIP code, provide it explicitly:
+## Running
+
+Only run a live submission against a test website you are explicitly
+authorized to test, and use authorized test contact details. The supplied
+prototype lead is `Test Lead`, `847-654-3210`, `test@gmail.com`. Submission is
+disabled unless the homepage's domain is explicitly authorized with
+`--authorize-domain`. Linked subdomains are allowed; separately hosted
+inventory providers must each be authorized by repeating that option.
 
 ```powershell
-python dealership_inquiry.py https://dealership-homepage.example --zip 60000
+python dealership_inquiry.py https://authorized-test-dealer.example `
+  --authorize-domain authorized-test-dealer.example `
+  --zip 20147
 ```
 
-Use `--headed` to run a visible browser. The tool prints JSON with a `status`
-of `confirmed`, `not_confirmed`, `blocked`, or `error`. A successful form
-click alone is not treated as confirmation; the result must include a
-recognizable receipt message or confirmation page.
+`--zip` overrides ZIP discovery. Otherwise the tool checks Schema.org
+JSON-LD `postalCode`, a `zipcode` URL parameter, and visible US address text.
+Use `--headed` to display the browser. If Chrome is installed, use its channel
+instead of bundled Chromium:
 
-## Live Testing Results
+```powershell
+python dealership_inquiry.py https://authorized-test-dealer.example `
+  --authorize-domain authorized-test-dealer.example `
+  --zip 20147 --headed --channel chrome
+```
 
-### Sites Tested
+Each run emits JSON to stdout and structured JSON stage events to stderr.
+Defaults save the final report to `reports/latest.json`, failure screenshots
+to `reports/screenshots/`, and a persistent duplicate-attempt ledger to
+`.inquiry-state.sqlite3`. Override them with `--report`,
+`--screenshots-dir`, and `--state-file`. A submission with no verifiable
+receipt is marked uncertain in the ledger and will not be automatically
+retried; inspect the report and site before choosing a new state file.
 
-| Site | Status | Details |
-|------|--------|---------|
-| Ourisman Fairfax Toyota | blocked | Headless run received Access Denied. Visible browser reached inventory but vehicle cards use role="link group" pattern (Toyota SmartPath). A 2026 RAV4 SE dialog requires ZIP 22030 and marketing consent for phone number. |
-| Local fixture (mock server) | confirmed | End-to-end test with mock dealership site successfully found inventory → vehicle → form → confirmation. |
-| test://access-denied | blocked | Correctly reports when homepage denies browser access. |
+Statuses are `confirmed`, `not_confirmed`, `blocked`, and `error`. CAPTCHA,
+access-denial, and rate-limit responses are reported without bypassing or
+retrying. The tool blocks forms that tie the supplied phone number to
+marketing calls or texts, and does not check or accept marketing consent.
 
-### Confirmation Target
+## Tests
 
-**Current result: 0/1 confirmed** from live sites.
-
-One live site (Ourisman Fairfax Toyota) blocked submission due to:
-1. Headless browser access denial
-2. Marketing consent requirement for phone number (the test lead's phone would authorize marketing calls/texts, which we block per design)
-
-### Test Lead Data
-
-- First name: Test
-- Last name: Lead
-- Phone: 847-654-3210
-- Email: test@gmail.com
-
-## Blocker and Troubleshooting
-
-### Primary Blocker: Marketing Consent Safeguard
-
-The first live attempt encountered a site that explicitly ties phone submission to marketing calls/texts. Our safeguard correctly blocks this submission rather than proceeding with potentially unwanted marketing consent. This is intentional behavior per the design to avoid spamming real dealers.
-
-### Headless Browser Blocks
-
-Some dealer websites deny headless browser access. Retrying with `--headed` flag may succeed. The tool reports the blockage clearly.
-
-### Dynamic Link Discovery
-
-Modern dealership sites (notably Toyota's SmartPath) use `role="link group"` elements instead of standard `<a href>` links. The discovery code:
-
-1. Uses `page.get_by_role("link")` which matches both `role="link"` and `role="link group"` per Playwright docs
-2. Processes these elements differently based on their properties
-3. Handles tabindex="0" elements that require special click handling
-
-### ZIP Code Inference
-
-The tool attempts to infer the required ZIP code from page text. When a known ZIP (22030 for Ourisman Fairfax) is provided, the tool can proceed past dialogs that would otherwise block.
-
-## Local Testing
-
-The end-to-end local fixture verifies:
-- Link discovery (inventory → vehicle)
-- Lead field values (first name, last name, phone, email)
-- Form submission and confirmation detection
-- Marketing consent safeguard (blocks when phone tied to marketing terms)
-
-Run tests with:
+Install Chromium before running the browser-backed tests.
 
 ```powershell
 python -m pytest tests/test_helpers.py -v
+python -m pytest -v
 ```
 
-All 7 tests pass:
-- NormalizeUrlTests: 3 tests for URL normalization
-- DealershipFlowTests: 2 tests for end-to-end flow and access denial
-- ContactConsentTests: 2 tests for ZIP inference and marketing consent
+The local integration suite uses only a loopback HTTP fixture. It covers
+multiple dealership layouts, dynamic inventory, accessible role-based cards,
+embedded/dialog forms, ZIP override, vehicle/form matching, invalid required
+fields, unsafe/used destinations, denied access, CAPTCHA, HTTP 429 and 500,
+delayed receipt content, duplicate prevention, screenshots, and JSON reports.
+These fixture results do not imply that a real dealership submission works.
 
-## Design Decisions
+## Test results and live-site evidence
 
-1. **No CAPTCHA bypass**: The tool reports blocks from CAPTCHA/human verification challenges but does not attempt to bypass them.
+| Target | Result |
+|---|---|
+| Local dealership fixtures | Automated tests verify form submission and a newly displayed receipt. |
+| Ourisman Fairfax Toyota | No lead submitted; no receipt confirmed. The first headless attempt was denied. A visible-browser investigation reached Toyota SmartPath and a 2026 RAV4 SE availability dialog. The dialog linked the phone field to marketing calls/texts; submission was stopped. |
 
-2. **Marketing consent safeguard**: When a form's phone field is tied to explicit marketing consent terms ("marketing calls or text messages"), the tool blocks submission rather than submitting without consent.
+The site displayed ZIP 22030 in its Fairfax address and SmartPath URL. ZIP
+20147 was supplied for local override testing only; it was not submitted to
+the dealership. No live submission has been authorized or performed.
 
-3. **Role-based link discovery**: Uses Playwright's `get_by_role("link")` to find both standard links and accessible links (role="link group") for modern dealership sites.
+## Troubleshooting and limitations
 
-4. **Scoring algorithm**: Links are scored based on text context, URL patterns, and proximity to vehicle-related content.
+- For browser-backed runs, install the browser with
+  `python -m playwright install chromium`. If using `--channel chrome`, install
+  Google Chrome separately. `--headed` displays the launched browser; it does
+  not attach to an already-running Chrome profile.
+- Headless browser access may be denied. Try a visible browser only where
+  authorized. The tool will report access blocks; it does not disguise
+  automation or bypass site restrictions.
+- Inventory cards/forms vary. Discovery uses visible links, URL clues,
+  accessible roles, and bounded DOM-condition waits, but unusual dealer
+  platforms can still be reported as blocked.
+- New inventory is validated from link labels, URL paths/parameters, and the
+  destination. Details are required to remain in a new-inventory flow, and
+  forms must match the vehicle VIN or visible model identity.
+- Receipt detection requires a recognized phrase to appear after submit.
+  Custom confirmation language may result in `not_confirmed`; generic
+  success/thank-you URLs alone do not count.
+- A request with an uncertain result is not retried automatically. The local
+  SQLite ledger intentionally errs on the side of avoiding duplicate leads.
+- ZIP extraction handles common US five-digit addresses and JSON-LD
+  `postalCode`; ambiguous or non-US formats may need `--zip`.
+- Some forms require additional fields, consent, CAPTCHA, login, or
+  browser-specific behavior. Unmapped required fields block submission.
 
-## Technical Architecture
+## GitHub Actions
 
-- `normalize_url()`: Validates and normalizes URLs with scheme enforcement
-- `_visible_links()`: Discovers visible links with crash resilience for pages with many links
-- `_inventory_link()`: Scores and ranks new-vehicle inventory page links
-- `_vehicle_link()`: Scores and ranks vehicle/detail page links
-- `_follow_link()`: Follows links with special handling for onclick and role="link group" elements
-- `_access_denied()`: Detects access denial pages
-- `_find_inquiry_form()`: Locates forms with name, phone, email fields
-- `_fill_inquiry_form()`: Fills form with test lead data (blocking on marketing consent)
-- `_confirmation()`: Detects receipt confirmation on page
-
-🤖 Generated with [Claude Code](https://claude.com/claude-code)
+`.github/workflows/tests.yml` installs Python dependencies and Playwright
+Chromium, then runs the full local test suite on pushes and pull requests.
