@@ -67,6 +67,13 @@ class DealershipLayoutIntegrationTests(unittest.TestCase):
                     return
                 if path == "/":
                     layout = query.get("layout", ["standard"])[0]
+                    if layout == "inventory-fallback":
+                        self._respond(
+                            """<article><h2>New vehicle inventory</h2>
+                            <a href="javascript:void(0)">Shop new vehicles inventory</a></article>
+                            <a href="/new-inventory?type=new&layout=inventory-fallback">New</a>"""
+                        )
+                        return
                     route = f"/new-inventory?type=new&layout={layout}"
                     if layout == "used-target":
                         route = "/used-inventory?type=used"
@@ -105,7 +112,44 @@ class DealershipLayoutIntegrationTests(unittest.TestCase):
                         "2026 New Model A - View Details</a></article>"
                     )
                     return
+                if path == "/embedded-form":
+                    if query.get("layout") == ["iframe-parent-only-confirmation"]:
+                        form = self._form(
+                            "/submit-uncertain",
+                            identity="VIN-A",
+                        ).replace(
+                            '<form method="post"',
+                            '<form method="post" onsubmit="parent.postMessage(&quot;widget-toast&quot;, &quot;*&quot;)"',
+                        )
+                        self._respond(form)
+                        return
+                    self._respond(self._form("/submit", identity="VIN-A"))
+                    return
                 if path == "/vehicle/model-a":
+                    if query.get("layout") in (
+                        ["iframe"],
+                        ["iframe-parent-only-confirmation"],
+                    ):
+                        parent_listener = (
+                            """<script>
+                            addEventListener('message', event => {
+                              if (event.data === 'widget-toast') {
+                                document.body.insertAdjacentHTML(
+                                  'beforeend', '<p>Your inquiry has been received</p>'
+                                );
+                              }
+                            });
+                            </script>"""
+                            if query.get("layout")
+                            == ["iframe-parent-only-confirmation"]
+                            else ""
+                        )
+                        self._respond(
+                            f"""<h1>2026 Model A</h1>{parent_listener}
+                            <iframe title="Vehicle Inquiry"
+                              src="/embedded-form?vin=VIN-A&layout={query.get("layout", ["iframe"])[0]}"></iframe>"""
+                        )
+                        return
                     if query.get("layout") == ["mislabelled-used"]:
                         self._respond("<title>Used 2026 Model A</title><h1>Used 2026 Model A</h1>")
                         return
@@ -244,6 +288,12 @@ class DealershipLayoutIntegrationTests(unittest.TestCase):
         result = self.run_site("/delayed-with-used")
         self.assertEqual(result.status, "confirmed", result.message)
 
+    def test_skips_unsafe_inventory_candidate_and_uses_valid_fallback(self):
+        result = self.run_site("/?layout=inventory-fallback")
+        self.assertEqual(result.status, "confirmed", result.message)
+        self.assertIn("/new-inventory?type=new", result.inventory)
+        self.assertEqual(self.handler.submissions.get("/submit", 0), 1)
+
     def test_navigates_role_link_group_vehicle_card(self):
         result = self.run_site("/?layout=group")
         self.assertEqual(result.status, "confirmed", result.message)
@@ -255,6 +305,19 @@ class DealershipLayoutIntegrationTests(unittest.TestCase):
     def test_opens_and_submits_embedded_dialog_form(self):
         result = self.run_site("/?layout=dialog")
         self.assertEqual(result.status, "confirmed", result.message)
+
+    def test_discovers_and_submits_form_inside_iframe(self):
+        result = self.run_site("/?layout=iframe")
+        self.assertEqual(result.status, "confirmed", result.message)
+        self.assertEqual(result.form_discovery_result, "found")
+        self.assertEqual(result.submission_result, "confirmed")
+        self.assertEqual(self.handler.submissions.get("/submit", 0), 1)
+
+    def test_parent_widget_receipt_does_not_confirm_iframe_submission(self):
+        result = self.run_site("/?layout=iframe-parent-only-confirmation")
+        self.assertEqual(result.status, "not_confirmed")
+        self.assertIsNone(result.confirmation)
+        self.assertEqual(self.handler.submissions.get("/submit-uncertain"), 1)
 
     def test_used_inventory_destination_is_rejected(self):
         result = self.run_site("/?layout=used-target")
@@ -303,10 +366,14 @@ class DealershipLayoutIntegrationTests(unittest.TestCase):
         self.assertEqual(self.handler.submissions.get("/submit", 0), 0)
 
     def test_failed_http_submission_is_not_confirmation(self):
-        result = self.run_site("/?layout=failed")
+        result = self.run_site("/?layout=failed", report=True)
         self.assertEqual(result.status, "not_confirmed")
         self.assertIsNone(result.confirmation)
         self.assertIn("HTTP 500", result.message)
+        report = json.loads(Path(result.report).read_text(encoding="utf-8"))
+        self.assertEqual(report["status"], "UNCONFIRMED")
+        self.assertIn("HTTP 500", report["failure_reason"])
+        self.assertEqual(report["submission_result"], "submitted_unconfirmed")
 
     def test_delayed_confirmation_is_detected_and_reported(self):
         result = self.run_site(
@@ -317,7 +384,10 @@ class DealershipLayoutIntegrationTests(unittest.TestCase):
         self.assertEqual(result.status, "confirmed", result.message)
         self.assertGreater(result.duration_seconds, 0)
         report = json.loads(Path(result.report).read_text(encoding="utf-8"))
-        self.assertEqual(report["status"], "confirmed")
+        self.assertEqual(report["status"], "CONFIRMED")
+        self.assertIsNone(report["failure_reason"])
+        self.assertEqual(report["form_discovery_result"], "found")
+        self.assertEqual(report["submission_result"], "confirmed")
         self.assertIn("duration_seconds", report)
         self.assertEqual(report["zip_code"], "20147")
 

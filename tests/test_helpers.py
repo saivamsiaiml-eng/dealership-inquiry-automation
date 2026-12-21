@@ -78,7 +78,19 @@ class CliConfigurationTests(unittest.TestCase):
             exit_code = main()
 
         self.assertEqual(exit_code, 1)
-        self.assertEqual(json.loads(output.getvalue())["status"], "blocked")
+        self.assertEqual(json.loads(output.getvalue())["status"], "BLOCKED")
+
+    def test_cli_serializes_startup_failures_as_failed(self):
+        output = StringIO()
+        with (
+            patch.object(sys, "argv", ["dealership_inquiry.py", "https://dealer.example"]),
+            patch("dealership_inquiry.run", side_effect=ValueError("Invalid input.")),
+            redirect_stdout(output),
+        ):
+            exit_code = main()
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(json.loads(output.getvalue())["status"], "FAILED")
 
 
 class DealershipFlowTests(unittest.TestCase):
@@ -204,6 +216,18 @@ class ContactConsentTests(unittest.TestCase):
             finally:
                 browser.close()
 
+    def test_ignores_invalid_state_code_and_accepts_zip_plus_four(self):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            page = browser.new_page()
+            try:
+                page.set_content(
+                    "<p>Example ZZ 99999. Dealership: Fairfax, VA 22030-1234</p>"
+                )
+                self.assertEqual(_infer_zip(page), "22030")
+            finally:
+                browser.close()
+
     def test_infers_zip_from_structured_business_data(self):
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch()
@@ -215,6 +239,27 @@ class ContactConsentTests(unittest.TestCase):
                     {"@type":"AutoDealer","address":{
                       "@type":"PostalAddress","postalCode":"20147-1234"
                     }}
+                    </script>
+                    """
+                )
+                self.assertEqual(_infer_zip(page), "20147")
+            finally:
+                browser.close()
+
+    def test_prioritizes_dealer_address_over_unrelated_structured_postal_code(self):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            page = browser.new_page()
+            try:
+                page.set_content(
+                    """
+                    <script type="application/ld+json">
+                    {"@graph":[
+                      {"@type":"AutoDealer","address":{
+                        "@type":"PostalAddress","postalCode":"20147"
+                      }},
+                      {"@type":"Review","postalCode":"90210"}
+                    ]}
                     </script>
                     """
                 )
