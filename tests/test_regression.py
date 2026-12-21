@@ -58,14 +58,13 @@ class ReportedBugRegressionTests(unittest.TestCase):
             finally:
                 browser.close()
 
-    def test_preexisting_receipt_text_does_not_count_as_new_confirmation(self):
+    def test_preexisting_receipt_text_remaining_on_page_is_not_new_confirmation(self):
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch()
             page = browser.new_page()
             try:
                 page.set_content("<p>Your inquiry has been received</p>")
                 previous_text = page.locator("body").inner_text().lower()
-                page.set_content("<p>Form submission is still processing</p>")
                 self.assertIsNone(_confirmation(page, previous_text, timeout_ms=100))
             finally:
                 browser.close()
