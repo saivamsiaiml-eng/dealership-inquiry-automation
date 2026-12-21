@@ -76,6 +76,7 @@ These fixture results do not imply that a real dealership submission works.
 |---|---|
 | Local dealership fixtures | `python -m pytest -v`: 36 passed on Python 3.13 with Playwright Chromium. One third-party AnyIO/pytest deprecation warning was emitted. |
 | Local Chrome demo | Headed Chrome completed the loopback fixture flow and detected its receipt in 2.607 seconds. This was not a dealership submission. |
+| Honda USA manufacturer homepage | One authorized visible run stopped at the homepage because no new-vehicle inventory link was identified. A “Search Inventory” control was visible, but no vehicle or form was reached. No lead was submitted and no receipt was confirmed. This is not a dealership-site result. |
 | Ourisman Fairfax Toyota | No lead submitted; no receipt confirmed. The first headless attempt was denied. A visible-browser investigation reached Toyota SmartPath and a 2026 RAV4 SE availability dialog. The dialog linked the phone field to marketing calls/texts; submission was stopped. |
 
 The site displayed ZIP 22030 in its Fairfax address and SmartPath URL. ZIP
